@@ -115,6 +115,9 @@ the Parquet copy, not which engine is faster.
   cheap when most data sits in the oldest run, as it does after compaction.
 - **Not handled:** merge operands (the exporter and the hook refuse them) and TTL expiry
   (expired rows still appear until compaction drops them).
+- **Old files go at once.** `export` deletes the files of the previous checkpoint right
+  after it publishes the new list. A DuckDB query that started before can lose a file.
+  A real exporter would keep them for one more round.
 - **Trivial moves.** If `enable_trivial_move` is on, the coordinator moves some SSTs
   without a rewrite, so no hook runs. `export` converts them.
 - The Parquet files live on the local disk here. With S3, `export` would write them
