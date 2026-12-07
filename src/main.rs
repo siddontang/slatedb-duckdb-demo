@@ -5,7 +5,13 @@
 //! checkpoint lists and that has no Parquet file yet, and drops Parquet files
 //! whose SST left the tree. `scan` runs the demo query through SlateDB, and
 //! `query.py` runs it through DuckDB over the Parquet files.
+//!
+//! With `gen --remote-compaction`, compaction runs in a separate `worker`
+//! process. The worker writes the Parquet file of each output SST while it
+//! compacts (see `observer.rs`), so `export` converts only what the hook
+//! missed: L0 SSTs and SSTs whose hook failed.
 
+mod observer;
 mod schema;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -27,12 +33,15 @@ use rand::{rngs::StdRng, Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
 use slatedb::admin::Admin;
 use slatedb::config::{
-    CheckpointOptions, FlushOptions, FlushType, PutOptions, Settings,
+    CheckpointOptions, CompactorOptions, FlushOptions, FlushType, PutOptions, Settings,
     WriteOptions,
 };
 use slatedb::object_store::local::LocalFileSystem;
 use slatedb::object_store::ObjectStore;
-use slatedb::{Db, DbReaderBuilder, DbReaderMode, SstReader, ValueDeletable, WriteBatch};
+use slatedb::{
+    CompactionWorkerBuilder, Db, DbReaderBuilder, DbReaderMode, SstReader, ValueDeletable,
+    WriteBatch,
+};
 
 use schema::{Order, REGIONS};
 
@@ -66,9 +75,26 @@ enum Cmd {
         /// Seconds to keep the DB open after writing, so compaction can run.
         #[arg(long, default_value_t = 0)]
         settle_secs: u64,
+        /// Run no compaction worker in this process. A `worker` process runs
+        /// the compactions that this process schedules.
+        #[arg(long)]
+        remote_compaction: bool,
+    },
+    /// Run a standalone compaction worker that writes a Parquet file for each
+    /// output SST. Stops on Ctrl-C.
+    Worker {
+        /// Run without the Parquet hook, to measure what the hook costs.
+        #[arg(long)]
+        no_hook: bool,
     },
     /// Pin a new checkpoint and bring the Parquet copy up to date with it.
-    Export,
+    Export {
+        /// Delete hook Parquet files that no checkpoint uses and that are older
+        /// than this. They come from compactions that failed or are not yet
+        /// committed.
+        #[arg(long, default_value_t = 600)]
+        orphan_secs: u64,
+    },
     /// Run the demo query through SlateDB at the exported checkpoint.
     Scan,
 }
@@ -122,12 +148,27 @@ async fn main() -> Result<()> {
             seed,
             l0_mib,
             settle_secs,
-        } => gen(&cli.data, orders, updates, deletes, seed, l0_mib, settle_secs).await,
-        Cmd::Export => export(&cli.data).await,
+            remote_compaction,
+        } => {
+            gen(
+                &cli.data,
+                orders,
+                updates,
+                deletes,
+                seed,
+                l0_mib,
+                settle_secs,
+                remote_compaction,
+            )
+            .await
+        }
+        Cmd::Worker { no_hook } => worker(&cli.data, no_hook).await,
+        Cmd::Export { orphan_secs } => export(&cli.data, orphan_secs).await,
         Cmd::Scan => scan(&cli.data).await,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn gen(
     data: &FsPath,
     orders: u64,
@@ -136,13 +177,22 @@ async fn gen(
     seed: u64,
     l0_mib: usize,
     settle_secs: u64,
+    remote_compaction: bool,
 ) -> Result<()> {
     let state_path = data.join("gen.json");
     let mut state: GenState = read_json(&state_path)?;
-    let settings = Settings {
+    let mut settings = Settings {
         l0_sst_size_bytes: l0_mib << 20,
         ..Settings::default()
     };
+    if remote_compaction {
+        // The coordinator still runs here and schedules compactions. A
+        // separate `worker` process claims and runs them.
+        settings.compactor_options = Some(CompactorOptions {
+            worker: None,
+            ..CompactorOptions::default()
+        });
+    }
     let db = Db::builder(DB_PATH, object_store(data)?)
         .with_settings(settings)
         .build()
@@ -214,6 +264,12 @@ async fn gen(
     }
     db.close().await?;
     Ok(())
+}
+
+fn writer_props() -> Result<WriterProperties> {
+    Ok(WriterProperties::builder()
+        .set_compression(Compression::ZSTD(ZstdLevel::try_new(3)?))
+        .build())
 }
 
 fn parquet_schema() -> Arc<Schema> {
@@ -304,9 +360,7 @@ async fn convert(
     let sst = reader.open_with_handle(view.sst.clone())?;
     let index = sst.index().await?;
     let range = view.visible_range();
-    let props = WriterProperties::builder()
-        .set_compression(Compression::ZSTD(ZstdLevel::try_new(3)?))
-        .build();
+    let props = writer_props()?;
     let tmp = out.with_extension("parquet.tmp");
     let mut writer = ArrowWriter::try_new(
         std::fs::File::create(&tmp)?,
@@ -343,7 +397,25 @@ async fn convert(
     Ok(rows)
 }
 
-async fn export(data: &FsPath) -> Result<()> {
+async fn worker(data: &FsPath, no_hook: bool) -> Result<()> {
+    let parquet_dir = data.join("parquet");
+    std::fs::create_dir_all(&parquet_dir)?;
+    let supplier = Arc::new(observer::ParquetObserverSupplier::new(parquet_dir));
+    let mut builder = CompactionWorkerBuilder::new(DB_PATH, object_store(data)?);
+    if !no_hook {
+        builder = builder.with_output_observer_supplier(supplier.clone());
+    }
+    let worker = builder.build().await?;
+    println!("worker: running; Ctrl-C to stop");
+    tokio::select! {
+        r = worker.run() => r?,
+        _ = tokio::signal::ctrl_c() => worker.stop().await?,
+    }
+    println!("worker: stopped; {}", supplier.stats());
+    Ok(())
+}
+
+async fn export(data: &FsPath, orphan_secs: u64) -> Result<()> {
     let started = Instant::now();
     let store = object_store(data)?;
     let parquet_dir = data.join("parquet");
@@ -383,12 +455,20 @@ async fn export(data: &FsPath) -> Result<()> {
     );
     let reader = SstReader::new(DB_PATH, store.clone(), Some(meta_cache), None);
     let mut files = BTreeMap::new();
-    let (mut converted, mut kept, mut rows) = (0, 0, 0);
+    let (mut converted, mut from_hook, mut kept, mut rows) = (0, 0, 0, 0);
     for view in &views {
         let id = view.id.to_string();
         if let Some(name) = old.files.get(&id) {
             files.insert(id, name.clone());
             kept += 1;
+            continue;
+        }
+        // The compaction worker may have written this SST's file already. It
+        // covers the whole SST, so use it only for views of the whole SST.
+        let hook_name = observer::file_name(view.sst.id.value());
+        if view.visible_range().is_none() && parquet_dir.join(&hook_name).exists() {
+            files.insert(id, hook_name);
+            from_hook += 1;
             continue;
         }
         let name = format!("{id}.parquet");
@@ -412,11 +492,27 @@ async fn export(data: &FsPath) -> Result<()> {
             removed += 1;
         }
     }
+    // Hook files that no checkpoint uses: from failed compactions, or from
+    // compactions that are not committed yet. Keep young ones; a later export
+    // may use them.
+    let mut orphans = 0;
+    for entry in std::fs::read_dir(&parquet_dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !observer::is_hook_file(&name) || live.contains(&&name) {
+            continue;
+        }
+        let age = entry.metadata()?.modified()?.elapsed().unwrap_or_default();
+        if age > Duration::from_secs(orphan_secs) {
+            std::fs::remove_file(entry.path()).ok();
+            orphans += 1;
+        }
+    }
     if let Some(id) = old.checkpoint_id {
         admin.delete_checkpoint(id).await.ok();
     }
     println!(
-        "export: manifest {} ({} L0 + {} sorted runs): converted {converted} SSTs ({rows} rows), kept {kept}, removed {removed} in {:.2}s",
+        "export: manifest {} ({} L0 + {} sorted runs): converted {converted} SSTs ({rows} rows), from hook {from_hook}, kept {kept}, removed {removed}, orphans removed {orphans} in {:.2}s",
         cp.manifest_id,
         manifest.l0().len(),
         manifest.compacted().len(),
