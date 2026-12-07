@@ -31,9 +31,21 @@ pub fn file_name(sst_id: Ulid) -> String {
     format!("sst-{sst_id}.parquet")
 }
 
-/// True for files the observer writes, including unfinished ones.
-pub fn is_hook_file(name: &str) -> bool {
-    name.starts_with("sst-")
+/// A file the observer writes.
+pub enum HookFile {
+    /// `sst-<id>.parquet`: the Parquet file of SST `<id>`.
+    Finished(Ulid),
+    /// `sst-<id>.parquet.tmp`: a file the observer has not finished.
+    Unfinished,
+}
+
+/// Parses the name of a file the observer writes. Returns `None` for other files.
+pub fn parse_hook_file(name: &str) -> Option<HookFile> {
+    let rest = name.strip_prefix("sst-")?;
+    if rest.ends_with(".parquet.tmp") {
+        return Some(HookFile::Unfinished);
+    }
+    rest.strip_suffix(".parquet")?.parse().ok().map(HookFile::Finished)
 }
 
 #[derive(Default)]

@@ -47,9 +47,10 @@ writer (coordinator) ──► SlateDB ◄── worker process: compacts, and w
 ```
 
 The hook is best effort. If it fails, the worker logs a warning and the compaction goes on.
-`export` converts that SST later. A hook file whose SST never reaches a checkpoint (a
-failed compaction, or an SST that was compacted again before the next export) is an
-orphan. `export` deletes orphans older than `--orphan-secs` (default 600).
+`export` converts that SST later. A hook file that no checkpoint uses may belong to a
+compaction that is not committed yet, so `export` keeps it while its SST exists. When
+SlateDB's garbage collector deletes the SST, `export` deletes the file too. Unfinished
+files (`.parquet.tmp`) from a crashed worker are deleted after `--orphan-secs` (default 600).
 
 The table is fixed: `orders(order_id, customer_id, region, amount_cents, ts_ms)`.
 `src/schema.rs` encodes rows into SlateDB keys and values and decodes them back.

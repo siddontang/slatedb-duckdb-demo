@@ -37,7 +37,7 @@ use slatedb::config::{
     WriteOptions,
 };
 use slatedb::object_store::local::LocalFileSystem;
-use slatedb::object_store::ObjectStore;
+use slatedb::object_store::{ObjectStore, ObjectStoreExt};
 use slatedb::{
     CompactionWorkerBuilder, Db, DbReaderBuilder, DbReaderMode, SstReader, ValueDeletable,
     WriteBatch,
@@ -89,9 +89,8 @@ enum Cmd {
     },
     /// Pin a new checkpoint and bring the Parquet copy up to date with it.
     Export {
-        /// Delete hook Parquet files that no checkpoint uses and that are older
-        /// than this. They come from compactions that failed or are not yet
-        /// committed.
+        /// Delete unfinished hook files (`.parquet.tmp`) older than this. A
+        /// worker that crashed during an SST leaves one behind.
         #[arg(long, default_value_t = 600)]
         orphan_secs: u64,
     },
@@ -492,18 +491,37 @@ async fn export(data: &FsPath, orphan_secs: u64) -> Result<()> {
             removed += 1;
         }
     }
-    // Hook files that no checkpoint uses: from failed compactions, or from
-    // compactions that are not committed yet. Keep young ones; a later export
-    // may use them.
+    // Hook files that this checkpoint does not use. A file whose SST still
+    // exists may belong to a compaction that is not committed yet, so keep it.
+    // Once SlateDB's garbage collector deletes the SST, delete its file too.
+    // This follows SlateDB's own rules for checkpoints and failed compactions.
     let mut orphans = 0;
     for entry in std::fs::read_dir(&parquet_dir)? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !observer::is_hook_file(&name) || live.contains(&&name) {
+        let Some(hook) = observer::parse_hook_file(&name) else {
+            continue;
+        };
+        if live.contains(&&name) {
             continue;
         }
-        let age = entry.metadata()?.modified()?.elapsed().unwrap_or_default();
-        if age > Duration::from_secs(orphan_secs) {
+        let orphan = match hook {
+            observer::HookFile::Finished(sst_id) => {
+                let sst = slatedb::object_store::path::Path::from(format!(
+                    "{DB_PATH}/compacted/{sst_id}.sst"
+                ));
+                match store.head(&sst).await {
+                    Ok(_) => false,
+                    Err(slatedb::object_store::Error::NotFound { .. }) => true,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            observer::HookFile::Unfinished => {
+                let age = entry.metadata()?.modified()?.elapsed().unwrap_or_default();
+                age > Duration::from_secs(orphan_secs)
+            }
+        };
+        if orphan {
             std::fs::remove_file(entry.path()).ok();
             orphans += 1;
         }
