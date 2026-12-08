@@ -2694,7 +2694,7 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 [[package]]
 name = "slatedb"
 version = "0.18.1"
-source = "git+https://github.com/siddontang/slatedb?rev=c868db76#c868db766a6d4339b33a806dbcf050abe2ccfecf"
+source = "git+https://github.com/siddontang/slatedb?rev=87d11f57#87d11f571071eb0996051eeef1b4c25f3727e87e"
 dependencies = [
  "async-channel",
  "async-trait",
@@ -2737,7 +2737,7 @@ dependencies = [
 [[package]]
 name = "slatedb-common"
 version = "0.18.1"
-source = "git+https://github.com/siddontang/slatedb?rev=c868db76#c868db766a6d4339b33a806dbcf050abe2ccfecf"
+source = "git+https://github.com/siddontang/slatedb?rev=87d11f57#87d11f571071eb0996051eeef1b4c25f3727e87e"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2776,7 +2776,7 @@ dependencies = [
 [[package]]
 name = "slatedb-mirror"
 version = "0.18.1"
-source = "git+https://github.com/siddontang/slatedb?rev=c868db76#c868db766a6d4339b33a806dbcf050abe2ccfecf"
+source = "git+https://github.com/siddontang/slatedb?rev=87d11f57#87d11f571071eb0996051eeef1b4c25f3727e87e"
 dependencies = [
  "async-trait",
  "backon",
@@ -2799,7 +2799,7 @@ dependencies = [
 [[package]]
 name = "slatedb-txn-obj"
 version = "0.18.1"
-source = "git+https://github.com/siddontang/slatedb?rev=c868db76#c868db766a6d4339b33a806dbcf050abe2ccfecf"
+source = "git+https://github.com/siddontang/slatedb?rev=87d11f57#87d11f571071eb0996051eeef1b4c25f3727e87e"
 dependencies = [
  "async-trait",
  "bytes",

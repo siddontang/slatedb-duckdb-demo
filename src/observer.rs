@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use parquet::arrow::ArrowWriter;
+use slatedb::manifest::SsTableHandle;
 use slatedb::{
     CompactionOutputContext, CompactionOutputObserver, CompactionOutputObserverError,
     CompactionOutputObserverSupplier, RowEntry,
@@ -45,7 +46,10 @@ pub fn parse_hook_file(name: &str) -> Option<HookFile> {
     if rest.ends_with(".parquet.tmp") {
         return Some(HookFile::Unfinished);
     }
-    rest.strip_suffix(".parquet")?.parse().ok().map(HookFile::Finished)
+    rest.strip_suffix(".parquet")?
+        .parse()
+        .ok()
+        .map(HookFile::Finished)
 }
 
 #[derive(Default)]
@@ -90,8 +94,12 @@ impl CompactionOutputObserverSupplier for ParquetObserverSupplier {
         let path = self.dir.join(file_name(context.sst_id));
         let tmp = path.with_extension("parquet.tmp");
         let file = File::create(&tmp).map_err(err)?;
-        let writer = ArrowWriter::try_new(file, parquet_schema(), Some(writer_props().map_err(any_err)?))
-            .map_err(err)?;
+        let writer = ArrowWriter::try_new(
+            file,
+            parquet_schema(),
+            Some(writer_props().map_err(any_err)?),
+        )
+        .map_err(err)?;
         Ok(Some(Box::new(ParquetObserver {
             path,
             tmp,
@@ -148,7 +156,10 @@ impl CompactionOutputObserver for ParquetObserver {
         r.map_err(|e| self.fail(e))
     }
 
-    async fn finish(mut self: Box<Self>) -> Result<(), CompactionOutputObserverError> {
+    async fn finish(
+        mut self: Box<Self>,
+        _sst: &SsTableHandle,
+    ) -> Result<(), CompactionOutputObserverError> {
         let started = Instant::now();
         let r = (|| -> anyhow::Result<()> {
             if self.cols.rows > 0 {

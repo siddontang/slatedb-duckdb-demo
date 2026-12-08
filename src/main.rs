@@ -237,8 +237,11 @@ async fn gen(
         }
         in_batch += 1;
         if in_batch == 1000 {
-            db.write_with_options(std::mem::replace(&mut batch, WriteBatch::new()), &write_opts)
-                .await?;
+            db.write_with_options(
+                std::mem::replace(&mut batch, WriteBatch::new()),
+                &write_opts,
+            )
+            .await?;
             in_batch = 0;
         }
     }
@@ -361,11 +364,8 @@ async fn convert(
     let range = view.visible_range();
     let props = writer_props()?;
     let tmp = out.with_extension("parquet.tmp");
-    let mut writer = ArrowWriter::try_new(
-        std::fs::File::create(&tmp)?,
-        parquet_schema(),
-        Some(props),
-    )?;
+    let mut writer =
+        ArrowWriter::try_new(std::fs::File::create(&tmp)?, parquet_schema(), Some(props))?;
     let mut rows = 0;
     let mut cols = Columns::new();
     // Blocks are small object-store reads, so keep many in flight.
